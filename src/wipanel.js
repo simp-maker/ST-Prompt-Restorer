@@ -96,6 +96,7 @@ export async function renderWiPanel(container, { getSettings, setStatus }) {
         rerender();
     });
 
+    const scrollTop = container.querySelector('.pr-wi-list')?.scrollTop ?? 0;
     const list = el('div', { class: 'pr-wi-list' });
     for (const b of items) list.append(renderItem(b, { rerender, setStatus }));
     if (!items.length) {
@@ -115,22 +116,23 @@ export async function renderWiPanel(container, { getSettings, setStatus }) {
         el('div', { class: 'pr-toolbar' }, el('div', { class: 'pr-search' }, icon('fa-magnifying-glass'), search), kindSeg, clearBtn),
         list,
         foot);
+    list.scrollTop = scrollTop;
 }
 
 function renderItem(b, { rerender, setStatus }) {
     const isBook = b.kind === 'book';
-    const meta = el('div', { class: 'pr-row-meta' },
-        el('span', { class: `pr-chip ${isBook ? 'pr-chip-book' : ''}` }, isBook ? '북 전체' : '엔트리'));
-    if (!isBook) meta.append(el('span', { class: 'pr-chip', title: '원래 있던 북' }, icon('fa-book'), b.book));
-    if (isBook) meta.append(el('span', { class: 'pr-chip' }, `엔트리 ${b.entryCount ?? 0}개`));
-    for (const k of (b.keys || []).slice(0, 3)) meta.append(el('span', { class: 'pr-chip pr-chip-key' }, k));
-    meta.append(el('span', { class: 'pr-chip', title: `원래 크기 ${formatBytes(b.size)}, 이 백업으로 새로 쓴 공간 ${formatBytes(b.stored)}` }, formatBytes(b.size)));
-    meta.append(el('span', { class: 'pr-chip', title: formatDate(b.ts) }, formatShortDate(b.ts)));
+    const keys = (b.keys || []).slice(0, 3).join(', ');
+    const facts = [
+        isBook ? `북 전체, 엔트리 ${b.entryCount ?? 0}개` : `${b.book}의 엔트리`,
+        keys ? `키 ${keys}` : null,
+        formatBytes(b.size),
+        formatShortDate(b.ts),
+    ].filter(Boolean);
+    const meta = el('div', { class: 'pr-row-meta', title: `${formatDate(b.ts)}\n원래 크기 ${formatBytes(b.size)}, 이 백업으로 새로 쓴 공간 ${formatBytes(b.stored)}` }, facts.join(' · '));
 
     const load = async () => decodeWi(await getWiBody(b.id));
     const actions = el('div', { class: 'pr-wi-actions' },
-        iconButton('fa-eye', '내용 보기', async () => viewData(b.title, await load(), isBook, b.book), 'pr-ib-primary'),
-        iconButton('fa-rotate-left', isBook ? '북 되살리기' : '엔트리 다시 넣기', async () => {
+        el('button', { class: 'pr-btn pr-btn-primary', type: 'button', onclick: async () => {
             if (isBook) {
                 const data = await load();
                 const name = await restoreBook(data, b.book);
@@ -140,7 +142,8 @@ function renderItem(b, { rerender, setStatus }) {
                 ui.restoreFor = ui.restoreFor === b.id ? null : b.id;
                 rerender();
             }
-        }),
+        } }, icon('fa-rotate-left'), el('span', {}, isBook ? '되살리기' : '다시 넣기')),
+        iconButton('fa-eye', '내용 보기', async () => viewData(b.title, await load(), isBook, b.book)),
         iconButton('fa-copy', 'JSON 복사', async () => {
             const ok = await copyText(JSON.stringify(await load(), null, 2));
             setStatus(ok ? '복사했습니다.' : '복사하지 못했습니다. 내용 보기에서 텍스트 선택 모드를 쓰세요.', ok ? '' : 'error');

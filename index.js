@@ -6,7 +6,7 @@ import { clearAll, getStorageStats, listChats, migrateLegacy, pruneWiBackups, re
 import { CHROMIUM_IDB_VALUE_LIMIT, getStChat } from './src/stdb.js';
 import { handleCaptured, handleWiChanged, initUi, openMainWindow, refreshTheme } from './src/ui.js';
 import { initWorldInfoBackup, onWiBackup } from './src/wi.js';
-import { estimateBytes, formatBytes } from './src/utils.js';
+import { downloadText, estimateBytes, formatBytes } from './src/utils.js';
 
 const MODULE = 'promptRestorer';
 
@@ -23,6 +23,7 @@ const DEFAULTS = Object.freeze({
     showWandButton: true,
     autoSelectCurrent: true,
     defaultSource: 'ext',
+    lastMode: 'all',
     readingMode: true,
     spacingMode: true,
     keepEscapes: false,
@@ -116,13 +117,22 @@ const SETTINGS_HTML = `
 
       <div class="pr-drawer-group">
         <div class="pr-drawer-title">저장소 상태</div>
-        <div id="pr_storage_info" class="pr-storage-info">불러오는 중…</div>
+        <dl id="pr_storage_info" class="pr-storage-info"></dl>
+        <small class="pr-drawer-hint">기록은 이 브라우저에만 저장됩니다. 많이 쌓여도 복원기 창을 열 때만 읽으므로 채팅 속도에는 거의 영향이 없습니다.</small>
         <div class="pr-drawer-buttons">
           <div id="pr_refresh_stats" class="menu_button" title="저장소 상태 새로고침"><i class="fa-solid fa-rotate"></i> 새로고침</div>
-          <div id="pr_persist" class="menu_button" title="브라우저가 저장 공간이 부족할 때 이 사이트 데이터를 자동으로 지우지 않도록 요청합니다."><i class="fa-solid fa-lock"></i> 영구 보존 요청</div>
+          <div id="pr_persist" class="menu_button" style="display:none" title="저장 공간이 부족할 때 브라우저가 이 사이트의 데이터를 자동으로 지우지 않도록 요청합니다."><i class="fa-solid fa-lock"></i> 자동 삭제 막기</div>
           <div id="pr_check_st" class="menu_button" title="현재 채팅의 프롬프트가 ST 기본 저장소에 제대로 저장되고 있는지 확인합니다."><i class="fa-solid fa-stethoscope"></i> 현재 채팅 점검</div>
           <div id="pr_rebuild" class="menu_button" title="채팅방 목록(개수·용량)을 기록에서 다시 계산합니다."><i class="fa-solid fa-screwdriver-wrench"></i> 목록 재구성</div>
-          <div id="pr_clear_all" class="menu_button redWarningBG" title="확장 저장소의 프롬프트 기록을 모두 지웁니다. 월드인포 백업과 ST 기본 저장소는 그대로 둡니다."><i class="fa-solid fa-trash"></i> 프롬프트 기록 비우기</div>
+        </div>
+        <div class="pr-drawer-buttons">
+          <div id="pr_export" class="menu_button" title="프롬프트 기록과 월드인포 백업을 파일 하나로 저장합니다."><i class="fa-solid fa-file-export"></i> 백업 파일 저장</div>
+          <div id="pr_import" class="menu_button" title="백업 파일의 기록을 지금 기록에 합칩니다. 이미 있는 기록은 건너뜁니다."><i class="fa-solid fa-file-import"></i> 백업 불러오기</div>
+          <input type="file" id="pr_import_file" hidden>
+        </div>
+        <small class="pr-drawer-hint">PC와 폰의 기록을 합치려면 한쪽에서 저장한 파일을 다른 쪽에서 불러오세요.</small>
+        <div class="pr-drawer-buttons pr-drawer-danger">
+          <div id="pr_clear_all" class="menu_button redWarningBG" title="확장 저장소의 프롬프트 기록을 모두 지웁니다. 월드인포 백업과 ST 기본 저장소는 그대로 둡니다."><i class="fa-solid fa-trash"></i> 프롬프트 기록 모두 지우기</div>
         </div>
       </div>
     </div>
@@ -134,24 +144,32 @@ async function updateStorageInfo() {
     if (!box) return;
     try {
         const st = await getStorageStats();
-        const lines = [
-            `프롬프트 기록 ${st.records.toLocaleString()}개 (채팅 ${st.chats.toLocaleString()}개)`,
-            `원래 크기 ${formatBytes(st.logicalBytes)} → 실제 사용 ${formatBytes(st.storedBytes)}${st.storedBytes ? ` (${Math.max(1, Math.round(st.logicalBytes / st.storedBytes))}분의 1)` : ''}`,
+        const rows = [
+            ['프롬프트 기록', `${st.records.toLocaleString()}개 (채팅 ${st.chats.toLocaleString()}개)`],
+            ['쓰는 공간', `${formatBytes(st.storedBytes)}${st.storedBytes ? `, 중복 제거 전 ${formatBytes(st.logicalBytes)}` : ''}`],
+            ['월드인포 백업', `${st.wiCount.toLocaleString()}개, ${formatBytes(st.wiStoredBytes)}`],
         ];
-        if (st.migrationPending) lines.push('예전(3.0) 기록을 중복 제거 형식으로 바꾸는 중입니다.');
-        lines.push(`월드인포 백업 ${st.wiCount.toLocaleString()}개, 실제 사용 ${formatBytes(st.wiStoredBytes)}`);
+        if (st.migrationPending) rows.push(['변환', '예전(3.0) 기록을 중복 제거 형식으로 바꾸는 중입니다.']);
         if (navigator.storage?.estimate) {
             const est = await navigator.storage.estimate();
-            if (est?.quota) lines.push(`이 사이트 브라우저 저장 공간: ${formatBytes(est.usage)} / ${formatBytes(est.quota)} 사용`);
+            if (est?.quota) rows.push(['브라우저 전체', `${formatBytes(est.usage)} 사용, 한도 ${formatBytes(est.quota)}`]);
         }
+        const persistBtn = document.getElementById('pr_persist');
         if (navigator.storage?.persisted) {
             const persisted = await navigator.storage.persisted();
-            lines.push(persisted ? '🔒 영구 보존: 켜짐 (브라우저가 자동으로 지우지 않음)' : '🔓 영구 보존: 꺼짐 (저장 공간이 부족하면 브라우저가 지울 수 있음)');
+            rows.push(['자동 삭제', persisted ? '막음. 켜 둬도 느려지지 않으니 끌 필요가 없습니다.' : '저장 공간이 부족하면 브라우저가 지울 수 있음']);
+            persistBtn.style.display = persisted ? 'none' : '';
+        } else {
+            rows.push(['자동 삭제', window.isSecureContext ? '이 브라우저는 막기를 지원하지 않습니다.' : 'http 주소로 접속 중이라 막기를 쓸 수 없습니다.']);
+            persistBtn.style.display = 'none';
         }
-        if (!window.isSecureContext) {
-            lines.push('ℹ️ http 주소로 접속 중이라 클립보드·영구 보존 기능이 제한될 수 있습니다.');
-        }
-        box.textContent = lines.join('\n');
+        box.replaceChildren(...rows.flatMap(([k, v]) => {
+            const dt = document.createElement('dt');
+            const dd = document.createElement('dd');
+            dt.textContent = k;
+            dd.textContent = v;
+            return [dt, dd];
+        }));
     } catch (e) {
         box.textContent = `저장소 상태를 읽지 못했습니다: ${e?.message ?? e}`;
     }
@@ -267,11 +285,11 @@ function bindSettingsUi() {
     document.getElementById('pr_refresh_stats').addEventListener('click', updateStorageInfo);
     document.getElementById('pr_persist').addEventListener('click', async () => {
         if (!navigator.storage?.persist) {
-            toastr.warning('이 브라우저는 영구 보존 요청을 지원하지 않습니다.', '프롬프트 복원기');
+            toastr.warning('이 브라우저는 이 기능을 지원하지 않습니다.', '프롬프트 복원기');
             return;
         }
         const ok = await navigator.storage.persist();
-        if (ok) toastr.success('영구 보존이 켜졌습니다.', '프롬프트 복원기');
+        if (ok) toastr.success('브라우저가 기록을 자동으로 지우지 않습니다.', '프롬프트 복원기');
         else toastr.warning('브라우저가 요청을 거절했습니다. (사이트를 즐겨찾기/홈 화면에 추가하거나 https로 접속하면 허용되는 경우가 많습니다)', '프롬프트 복원기');
         updateStorageInfo();
     });
@@ -280,6 +298,43 @@ function bindSettingsUi() {
         const n = await rebuildSummaries();
         toastr.success(`채팅방 ${n}개 목록을 다시 계산했습니다.`, '프롬프트 복원기');
         updateStorageInfo();
+    });
+    const backupRow = [document.getElementById('pr_export'), document.getElementById('pr_import')];
+    const runBackup = async (label, job) => {
+        if (backupRow[0].classList.contains('disabled')) return;
+        backupRow.forEach(b => b.classList.add('disabled'));
+        const note = toastr.info('준비하는 중…', `프롬프트 복원기: ${label}`, { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false });
+        try {
+            const message = await job(await import('./src/backup.js'), n => note?.find?.('.toast-message').text(`기록 ${n.toLocaleString()}개`));
+            toastr.success(message, '프롬프트 복원기');
+        } catch (e) {
+            console.error('[PromptRestorer]', label, e);
+            toastr.error(`${e?.message ?? e}`, `프롬프트 복원기: ${label} 실패`);
+        } finally {
+            toastr.clear(note, { force: true });
+            backupRow.forEach(b => b.classList.remove('disabled'));
+            updateStorageInfo();
+        }
+    };
+    backupRow[0].addEventListener('click', () => runBackup('백업 저장', async ({ exportBackup }, progress) => {
+        const { blob, records, wi } = await exportBackup(progress);
+        downloadText(`prompt-restorer_${new Date().toLocaleDateString('sv')}.prbackup`, blob, 'application/octet-stream');
+        return `기록 ${records.toLocaleString()}개, 월드인포 백업 ${wi.toLocaleString()}개를 담았습니다 (${formatBytes(blob.size)}).`;
+    }));
+    const importFile = document.getElementById('pr_import_file');
+    backupRow[1].addEventListener('click', () => { if (!backupRow[1].classList.contains('disabled')) importFile.click(); });
+    importFile.addEventListener('change', () => {
+        const file = importFile.files[0];
+        importFile.value = '';
+        if (!file) return;
+        runBackup('백업 불러오기', async ({ importBackup }, progress) => {
+            try {
+                const r = await importBackup(file, progress);
+                return `기록 ${r.added.toLocaleString()}개, 월드인포 백업 ${r.wi.toLocaleString()}개를 합쳤습니다. 이미 있던 기록 ${r.skipped.toLocaleString()}개는 건너뛰었습니다.`;
+            } finally {
+                handleCaptured({ chatId: null });
+            }
+        });
     });
     document.getElementById('pr_clear_all').addEventListener('click', async () => {
         const ctx = SillyTavern.getContext();

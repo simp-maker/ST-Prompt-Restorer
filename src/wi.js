@@ -215,6 +215,30 @@ export async function restoreEntry(entry, bookName) {
     return uid;
 }
 
+/** Adds several entries to a book with one save; entries whose text is already there are skipped. */
+export async function restoreEntries(list, bookName) {
+    const ctx = SillyTavern.getContext();
+    const names = ctx.getWorldInfoNames?.() ?? [];
+    const data = (names.includes(bookName) ? await ctx.loadWorldInfo(bookName) : null) || {};
+    data.entries ||= {};
+    const texts = new Set(Object.values(data.entries).map(e => e?.content));
+    const template = (await import('../../../../world-info.js').catch(() => null))?.newWorldInfoEntryTemplate || {};
+    let added = 0;
+    for (const { world: _w, ...entry } of list) {
+        if (texts.has(entry.content)) continue;
+        texts.add(entry.content);
+        const uid = freeUid(data.entries);
+        data.entries[uid] = { ...deepClone(template), ...deepClone(entry), uid };
+        added++;
+    }
+    if (added) {
+        await ctx.saveWorldInfo(bookName, data, true);
+        if (!names.includes(bookName)) await ctx.updateWorldInfoList?.();
+        ctx.reloadWorldInfoEditor?.(bookName);
+    }
+    return { added, skipped: list.length - added };
+}
+
 /**
  * Restores a whole book. Uses a new name when a book with that name exists.
  * @returns {Promise<string>} the name it was restored under

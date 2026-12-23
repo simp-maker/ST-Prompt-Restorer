@@ -1,8 +1,8 @@
 // Main window (opened as a SillyTavern popup).
 
-import { addRecord, clearChunkCache, deleteChat, deleteRecord, hasHash, listChats } from './db.js';
+import { addRecord, clearChunkCache, deleteChat, deleteRecord, hasHash, listChats, searchRecords } from './db.js';
 import { CHROMIUM_IDB_VALUE_LIMIT, getStChat, listStKeys, scanStChats } from './stdb.js';
-import { clearStCache, countEntries, createNavigator, getEntriesPage, getLatestEntry } from './entries.js';
+import { clearStCache, countEntries, createNavigator, getEntriesByIds, getEntriesPage, getLatestEntry } from './entries.js';
 import {
     DETAILED_FIELDS,
     TYPE_LABELS,
@@ -19,6 +19,7 @@ import { renderWiPanel } from './wipanel.js';
 import {
     contentToText,
     copyText,
+    createPopup,
     downloadText,
     el,
     estimateBytes,
@@ -30,27 +31,35 @@ import {
     iconButton,
     isNotEmpty,
     safeFileName,
+    setThemeClass,
     stripDataUris,
 } from './utils.js';
 
 const METADATA_KEY = 'sillyTavernBackupTool_metadata_v4';
 
 const SOURCES = [
-    { id: 'ext', label: '확장 저장소', icon: 'fa-box-archive', note: '이 확장이 보낼 때마다 저장한 기록입니다. 스와이프·재생성도 따로 남고, 같은 내용은 한 번만 저장됩니다.' },
-    { id: 'st', label: 'ST 기본 저장소', icon: 'fa-database', note: 'SillyTavern이 브라우저에 저장한 기록입니다. 메시지마다 마지막 프롬프트 하나만 남아 있고, 여기서는 읽기만 합니다.' },
-    { id: 'wi', label: '월드인포 백업', icon: 'fa-book-atlas', note: '월드인포 북이나 엔트리를 지우기 직전의 내용입니다. 보거나 다시 넣을 수 있습니다.' },
+    { id: 'ext', label: '확장 저장소', short: '확장', note: '보낼 때마다 저장한 기록입니다. 스와이프와 재생성도 따로 남습니다.' },
+    { id: 'st', label: 'ST 기본 저장소', short: 'ST 기본', note: 'SillyTavern이 저장한 기록입니다. 메시지마다 마지막 프롬프트 하나만 있고, 읽기만 합니다.' },
+    { id: 'wi', label: '월드인포 백업', short: '월드인포', note: '월드인포 북이나 엔트리를 지우기 직전의 내용입니다. 보거나 다시 넣을 수 있습니다.' },
 ];
 
+// ST keeps a whole chat in one value: do not read very large ones until asked to.
+const ST_AUTOLOAD_LIMIT = 30 * 1024 * 1024;
+
 const MODES = [
-    { id: 'rawPrompt', label: '마지막 프롬프트', icon: 'fa-message' },
-    { id: 'selected', label: '세부 정보', icon: 'fa-list-ul' },
-    { id: 'all', label: '전체 기록', icon: 'fa-timeline' },
+    { id: 'all', label: '전체 기록' },
+    { id: 'rawPrompt', label: '마지막 프롬프트' },
+    { id: 'selected', label: '세부 정보' },
 ];
 
 const state = {
     source: 'ext',
     items: [],
     selectedKeys: [],
+    multi: false,
+    content: null, // { term, map: chatId -> record ids } while showing a search inside prompts
+    contentAll: false, // show every record of the chat although a search is active
+    viewToken: 0,
     hideEmpty: true,
     favoritesOnly: false,
     mode: null,
@@ -66,6 +75,8 @@ const state = {
 
 let root = null;
 let popupOpen = false;
+let popupDialog = null;
+let mainPopup = null;
 const DOM = {};
 let getSettings = () => ({});
 let saveSettings = () => { };
@@ -86,8 +97,9 @@ function saveMetadata(m) {
 
 function setStatus(message, tone = '') {
     if (!DOM.status) return;
-    DOM.status.textContent = message || '';
-    DOM.status.dataset.tone = tone;
+    // Without a message the bar explains the current storage.
+    DOM.status.textContent = message || SOURCES.find(x => x.id === state.source)?.note || '';
+    DOM.status.dataset.tone = message ? tone : '';
 }
 
 function displayName(item) {
@@ -96,10 +108,6 @@ function displayName(item) {
 
 function findItem(key) {
     return state.items.find(i => i.key === key);
-}
-
-function chip(text, opts = {}) {
-    return el('span', { class: `pr-chip ${opts.cls || ''}`.trim(), title: opts.title || null }, opts.icon ? icon(opts.icon) : null, text);
 }
 
 function btn(label, onClick, { iconName, cls = '', title } = {}) {
@@ -112,7 +120,7 @@ function segmented(items, current, onPick, cls = '') {
     const wrap = el('div', { class: `pr-seg ${cls}`.trim(), role: 'tablist' });
     for (const it of items) {
         const b = el('button', { class: 'pr-seg-btn', type: 'button', role: 'tab', 'aria-selected': String(it.id === current), dataset: { id: it.id } },
-            it.icon ? icon(it.icon) : null, el('span', {}, it.label));
+            el('span', { class: it.short ? 'pr-label-long' : null }, it.label), it.short ? el('span', { class: 'pr-label-short', 'aria-hidden': 'true' }, it.short) : null);
         b.addEventListener('click', () => onPick(it.id));
         wrap.append(b);
     }
@@ -155,8 +163,8 @@ function avatarFor(item) {
 function applyTheme() {
     if (!root) return;
     const theme = getSettings().theme || 'st';
-    root.classList.remove('pr-theme-st', 'pr-theme-dark', 'pr-theme-light');
-    root.classList.add(`pr-theme-${theme}`);
+    setThemeClass(root, theme);
+    setThemeClass(popupDialog, theme);
     if (DOM.themeBtn) {
         DOM.themeBtn.replaceChildren(icon(theme === 'light' ? 'fa-sun' : theme === 'dark' ? 'fa-moon' : 'fa-palette'));
         DOM.themeBtn.title = `테마: ${theme === 'st' ? 'ST 테마 따르기' : theme === 'dark' ? '다크' : '라이트'} (눌러서 바꾸기)`;
@@ -203,70 +211,82 @@ function buildRoot() {
         applyTheme();
     });
     DOM.reloadBtn = iconButton('fa-rotate-right', '목록 다시 불러오기', () => reloadAll());
+    DOM.sourceSeg = segmented(SOURCES, state.source, (id) => switchSource(id), 'pr-tabs');
     const header = el('header', { class: 'pr-head' },
-        el('div', { class: 'pr-brand' }, el('span', { class: 'pr-brand-mark' }, icon('fa-clock-rotate-left')), el('span', { class: 'pr-brand-name' }, '프롬프트 복원기')),
+        el('h3', { class: 'pr-title' }, '프롬프트 복원기'),
+        DOM.sourceSeg,
         el('div', { class: 'pr-head-actions' }, DOM.reloadBtn, DOM.themeBtn));
 
-    DOM.sourceSeg = segmented(SOURCES, state.source, (id) => switchSource(id), 'pr-seg-source');
-    DOM.sourceNote = el('p', { class: 'pr-note' });
-    DOM.scanRow = el('div', { class: 'pr-scan-row' });
-
-    // chat panel
-    DOM.search = el('input', { type: 'search', class: 'pr-input pr-search-input', placeholder: '채팅 이름이나 캐릭터 설명으로 찾기' });
-    DOM.search.addEventListener('input', renderList);
-    DOM.sort = el('select', { class: 'pr-input pr-select', title: '정렬' },
+    // left: chat list
+    DOM.search = el('input', { type: 'search', class: 'pr-input pr-search-input', placeholder: '채팅 이름, 캐릭터 설명', 'aria-label': '채팅 찾기' });
+    DOM.search.addEventListener('input', () => { clearContentSearch(); renderList(); });
+    DOM.search.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !DOM.contentBtn.hidden) searchContent(); });
+    DOM.contentBtn = el('button', { class: 'pr-btn pr-content-btn', type: 'button', hidden: true, onclick: () => searchContent() });
+    DOM.sort = el('select', { class: 'pr-input pr-select', title: '정렬', 'aria-label': '정렬' },
         el('option', { value: 'recent' }, '최근 저장순'),
         el('option', { value: 'name' }, '이름순'),
         el('option', { value: 'size' }, '용량순'),
         el('option', { value: 'count' }, '기록 많은 순'));
     DOM.sort.addEventListener('change', renderList);
-    DOM.favBtn = iconButton('fa-star', '즐겨찾기만 보기', () => {
-        state.favoritesOnly = !state.favoritesOnly;
-        DOM.favBtn.classList.toggle('on', state.favoritesOnly);
-        renderList();
-    });
-    DOM.emptyBtn = iconButton('fa-eye-slash', '빈 채팅 숨기기', () => {
-        state.hideEmpty = !state.hideEmpty;
-        DOM.emptyBtn.classList.toggle('on', state.hideEmpty);
-        renderList();
-    });
-    DOM.emptyBtn.classList.add('on');
-    DOM.currentBtn = btn('현재 채팅', () => selectCurrentChat(true), { iconName: 'fa-location-crosshairs', cls: 'pr-btn-label-wide', title: '지금 열려 있는 채팅을 선택합니다' });
+    const filterButton = (iconName, title, key) => {
+        const b = iconButton(iconName, title, () => {
+            state[key] = !state[key];
+            b.classList.toggle('on', state[key]);
+            b.setAttribute('aria-pressed', String(state[key]));
+            renderList();
+        }, state[key] ? 'on' : '');
+        b.setAttribute('aria-pressed', String(state[key]));
+        return b;
+    };
+    DOM.favBtn = filterButton('fa-star', '즐겨찾기만 보기', 'favoritesOnly');
+    DOM.emptyBtn = filterButton('fa-eye-slash', '빈 채팅 숨기기', 'hideEmpty');
+    DOM.currentBtn = iconButton('fa-location-crosshairs', '지금 열려 있는 채팅 고르기', () => selectCurrentChat(true));
+    DOM.multiBtn = iconButton('fa-list-check', '여러 채팅 고르기', () => setMulti(!state.multi));
 
     DOM.listInfo = el('span', { class: 'pr-list-info' });
     DOM.listTools = el('div', { class: 'pr-list-tools' },
-        el('button', { class: 'pr-link', type: 'button', onclick: selectAllVisible }, '보이는 것 모두 선택'),
-        el('button', { class: 'pr-link', type: 'button', onclick: () => { state.selectedKeys = []; afterSelectionChange(); } }, '선택 해제'));
-    DOM.list = el('div', { class: 'pr-list', role: 'listbox', 'aria-multiselectable': 'true' });
-    DOM.desc = el('details', { class: 'pr-desc' });
+        el('button', { class: 'pr-link', type: 'button', onclick: selectAllVisible }, '모두 선택'),
+        el('button', { class: 'pr-link', type: 'button', onclick: () => { state.selectedKeys = []; renderList(); afterSelectionChange(); } }, '선택 해제'));
+    DOM.list = el('div', { class: 'pr-list', role: 'listbox', 'aria-label': '채팅 목록' });
+    DOM.scanRow = el('div', { class: 'pr-scan-row' });
+    DOM.multiGo = btn('', () => showDetail(true), { cls: 'pr-btn-primary pr-multi-go' });
+    DOM.multiGo.append(el('span'));
 
-    DOM.chatPanel = el('section', { class: 'pr-panel pr-chat-panel' },
-        el('div', { class: 'pr-toolbar' },
-            el('div', { class: 'pr-search' }, icon('fa-magnifying-glass'), DOM.search),
-            DOM.sort, DOM.favBtn, DOM.emptyBtn, DOM.currentBtn),
+    DOM.chatPanel = el('section', { class: 'pr-side' },
+        el('div', { class: 'pr-search' }, icon('fa-magnifying-glass'), DOM.search),
+        DOM.contentBtn,
+        el('div', { class: 'pr-side-tools' }, DOM.sort, DOM.currentBtn, DOM.favBtn, DOM.emptyBtn, DOM.multiBtn),
         el('div', { class: 'pr-list-head' }, DOM.listInfo, DOM.listTools),
         DOM.list,
-        DOM.desc);
+        DOM.scanRow,
+        DOM.multiGo);
 
-    // view panel
-    DOM.modeSeg = segmented(MODES, null, (id) => previewData(id), 'pr-seg-mode');
+    // right: what is stored for the selected chat(s)
+    DOM.detailName = el('div', { class: 'pr-detail-name' });
+    DOM.backBtn = iconButton('fa-arrow-left', '채팅 목록으로', () => showDetail(false), 'pr-back');
     DOM.sourceActions = el('div', { class: 'pr-source-actions' });
+    DOM.desc = el('details', { class: 'pr-desc' });
+    DOM.modeSeg = segmented(MODES, null, (id) => { saveSettings({ lastMode: id }); previewData(id); }, 'pr-seg-mode');
     DOM.viewOptions = el('div', { class: 'pr-view-options' });
     DOM.fieldChips = el('div', { class: 'pr-fields' });
     DOM.previewText = el('div', { class: 'pr-preview-text' });
     DOM.preview = el('div', { class: 'pr-preview', tabindex: '0' }, DOM.previewText);
     DOM.previewActions = el('div', { class: 'pr-preview-actions' });
-    DOM.viewPanel = el('section', { class: 'pr-panel pr-view-panel' },
-        el('div', { class: 'pr-view-head' }, DOM.modeSeg, DOM.sourceActions),
-        DOM.viewOptions,
+    DOM.detailBody = el('div', { class: 'pr-detail-body' },
+        el('div', { class: 'pr-detail-head' }, DOM.backBtn, DOM.detailName, DOM.sourceActions),
+        DOM.desc,
+        el('div', { class: 'pr-view-head' }, DOM.modeSeg, DOM.viewOptions),
         DOM.fieldChips,
         DOM.preview,
         DOM.previewActions);
+    DOM.detailEmpty = el('div', { class: 'pr-empty pr-detail-empty' }, '채팅을 고르면 저장된 프롬프트가 여기에 나옵니다.');
+    DOM.viewPanel = el('section', { class: 'pr-detail' }, DOM.detailBody, DOM.detailEmpty);
 
-    DOM.wiPanel = el('section', { class: 'pr-panel pr-wi-panel' });
+    DOM.wiPanel = el('section', { class: 'pr-wi-panel' });
+    DOM.split = el('div', { class: 'pr-split' }, DOM.chatPanel, DOM.viewPanel);
     DOM.status = el('div', { class: 'pr-status', role: 'status', 'aria-live': 'polite' });
 
-    root.append(header, DOM.sourceSeg, DOM.sourceNote, DOM.scanRow, DOM.chatPanel, DOM.viewPanel, DOM.wiPanel, DOM.status);
+    root.append(header, DOM.split, DOM.wiPanel, DOM.status);
 
     state.source = ['ext', 'st', 'wi'].includes(getSettings().defaultSource) ? getSettings().defaultSource : 'ext';
     updateSourceUi();
@@ -274,24 +294,105 @@ function buildRoot() {
 
 function updateSourceUi() {
     setSegmented(DOM.sourceSeg, state.source);
-    const src = SOURCES.find(s => s.id === state.source);
-    DOM.sourceNote.textContent = src?.note || '';
     const isWi = state.source === 'wi';
-    DOM.chatPanel.hidden = isWi;
-    DOM.viewPanel.hidden = isWi || !state.selectedKeys.length;
+    DOM.split.hidden = isWi;
     DOM.wiPanel.hidden = !isWi;
-    DOM.currentBtn.hidden = isWi;
+    updateDetailVisibility();
+    setStatus('');
     DOM.sort.querySelector('option[value="recent"]').disabled = state.source !== 'ext';
     if (state.source !== 'ext' && DOM.sort.value === 'recent') DOM.sort.value = 'name';
     if (state.source === 'ext' && !state.loaded) DOM.sort.value = 'recent';
     renderScanRow();
 }
 
+/** Small screens show either the list or the selected chat. */
+function showDetail(on) {
+    root?.classList.toggle('pr-show-detail', !!on && state.selectedKeys.length > 0);
+}
+
+function updateDetailVisibility() {
+    const n = state.selectedKeys.length;
+    DOM.detailBody.hidden = !n;
+    DOM.detailEmpty.hidden = !!n;
+    if (!n) showDetail(false);
+}
+
+function setMulti(on) {
+    state.multi = on;
+    if (!on && state.selectedKeys.length > 1) {
+        state.selectedKeys = state.selectedKeys.slice(0, 1);
+        afterSelectionChange();
+    }
+    updateMultiUi();
+    renderList();
+}
+
+function updateMultiUi() {
+    root.classList.toggle('pr-multi', state.multi);
+    DOM.multiBtn.classList.toggle('on', state.multi);
+    DOM.multiBtn.setAttribute('aria-pressed', String(state.multi));
+    DOM.list.setAttribute('aria-multiselectable', String(state.multi));
+    const n = state.selectedKeys.length;
+    DOM.multiGo.lastChild.textContent = `선택한 채팅 ${n}개 보기`;
+    DOM.multiGo.disabled = !n;
+}
+
+function updateListInfo(visible) {
+    const n = state.selectedKeys.length;
+    if (state.content) { DOM.listInfo.textContent = `"${state.content.term}" 찾은 채팅 ${visible}개`; return; }
+    DOM.listInfo.textContent = state.multi ? `채팅 ${visible}개 중 ${n}개 선택` : `채팅 ${visible}개`;
+}
+
+// ---------- search inside the stored prompts
+
+let contentToken = 0;
+
+function clearContentSearch() {
+    contentToken++;
+    if (!state.content) return;
+    state.content = null;
+    if (state.mode === 'all' && state.selectedKeys.length === 1) { state.page = 0; previewData('all'); }
+}
+
+async function searchContent() {
+    const term = DOM.search.value.trim();
+    if (term.length < 2) return;
+    const token = ++contentToken;
+    DOM.contentBtn.disabled = true;
+    DOM.contentBtn.textContent = '찾는 중…';
+    try {
+        const map = await searchRecords(term, () => token !== contentToken);
+        if (!map || token !== contentToken || state.source !== 'ext') return;
+        state.content = { term, map };
+        state.multi = false;
+        state.selectedKeys = state.selectedKeys.slice(0, 1).filter(k => map.has(k));
+        renderList();
+        afterSelectionChange();
+    } catch (e) {
+        console.error(e);
+        setStatus(`찾지 못했습니다: ${e?.message ?? e}`, 'error');
+    } finally {
+        updateContentButton();
+    }
+}
+
+function updateContentButton() {
+    const term = DOM.search.value.trim();
+    DOM.contentBtn.disabled = false;
+    DOM.contentBtn.hidden = state.source !== 'ext' || term.length < 2 || !!state.content;
+    DOM.contentBtn.textContent = `프롬프트 내용에서 "${term.length > 14 ? `${term.slice(0, 14)}…` : term}" 찾기`;
+}
+
+/** Record ids to list for a chat while a search is active, newest first. */
+function contentIds(key) {
+    return state.content && !state.contentAll ? [...(state.content.map.get(key) || [])].reverse() : null;
+}
+
 function renderScanRow() {
     DOM.scanRow.replaceChildren();
     if (state.source !== 'st') { DOM.scanRow.hidden = true; return; }
     DOM.scanRow.hidden = false;
-    DOM.scanRow.append(toggle('기록 개수·용량·설명까지 읽기', getSettings().stScanDetails !== false, (v) => {
+    DOM.scanRow.append(toggle('개수·용량·설명도 읽기', getSettings().stScanDetails !== false, (v) => {
         saveSettings({ stScanDetails: v });
         if (v && state.loaded && !state.scanning) startStScan();
         if (!v) state.scanToken++;
@@ -303,6 +404,8 @@ async function switchSource(id) {
     if (state.source === id) return;
     state.scanToken++;
     state.source = id;
+    contentToken++;
+    state.content = null;
     saveSettings({ defaultSource: id });
     state.items = [];
     state.selectedKeys = [];
@@ -310,6 +413,7 @@ async function switchSource(id) {
     state.mode = null;
     state.latestCache.clear();
     updateSourceUi();
+    renderList();
     if (id === 'wi') { await showWi(); return; }
     await loadList();
 }
@@ -364,8 +468,8 @@ async function loadList({ keepSelection = false } = {}) {
     state.loaded = true;
     state.selectedKeys = prev.filter(k => state.items.some(i => i.key === k));
     renderList();
-    afterSelectionChange({ keepMode: keepSelection });
-    setStatus(`채팅 ${state.items.length}개를 불러왔습니다.`);
+    setStatus('');
+    afterSelectionChange();
     if (state.source === 'st' && getSettings().stScanDetails !== false) startStScan();
 }
 
@@ -404,12 +508,15 @@ function selectCurrentChat(announce) {
     if (!item) { if (announce) setStatus('현재 채팅의 기록이 이 저장소에 없습니다.'); return false; }
     state.selectedKeys = [chatId];
     DOM.search.value = '';
+    contentToken++;
+    state.content = null;
     state.favoritesOnly = false;
     DOM.favBtn.classList.remove('on');
+    DOM.favBtn.setAttribute('aria-pressed', 'false');
     renderList();
-    afterSelectionChange();
+    afterSelectionChange({ auto: !announce });
+    showDetail(true);
     DOM.list.querySelector('.pr-row.selected')?.scrollIntoView({ block: 'nearest' });
-    if (announce) setStatus(`현재 채팅을 선택했습니다: ${displayName(item)}`);
     return true;
 }
 
@@ -420,6 +527,7 @@ function filteredItems() {
     return state.items.filter(item => {
         if (state.favoritesOnly && !item.metadata.isFavorite) return false;
         if (state.hideEmpty && item.scanned && (!item.count || !item.hasPrompt)) return false;
+        if (state.content) return state.content.map.has(item.key);
         if (term) {
             const hay = `${displayName(item)}\n${item.descSnippet || ''}`.toLowerCase();
             if (!hay.includes(term)) return false;
@@ -443,38 +551,43 @@ function renderList() {
     for (const item of items) frag.append(renderRow(item));
     if (!items.length) {
         const msg = state.items.length
-            ? '조건에 맞는 채팅이 없습니다. 검색어나 필터를 바꿔 보세요.'
+            ? (state.content ? '이 말이 들어간 기록이 없습니다.' : '조건에 맞는 채팅이 없습니다. 검색어나 필터를 바꿔 보세요.')
             : state.source === 'ext'
                 ? '아직 저장된 기록이 없습니다. 메시지를 보내면 여기에 쌓입니다. 예전 기록은 "ST 기본 저장소"에서 볼 수 있습니다.'
                 : 'ST 기본 저장소가 비어 있습니다.';
         frag.append(el('div', { class: 'pr-empty' }, msg));
     }
     DOM.list.replaceChildren(frag);
-    DOM.listInfo.textContent = `채팅 ${items.length}개${state.selectedKeys.length ? ` 중 ${state.selectedKeys.length}개 선택` : ''}`;
+    updateListInfo(items.length);
+    updateMultiUi();
+    updateContentButton();
+}
+
+/** "Name - 2026-12-17@21h30m" -> name and the rest, so long file names stay readable. */
+function splitName(item) {
+    const full = displayName(item);
+    const name = item.charName || guessCharName(full);
+    if (name && full.startsWith(`${name} - `)) return [name, full.slice(name.length + 3)];
+    return [full, ''];
 }
 
 function renderRow(item) {
     const selected = state.selectedKeys.includes(item.key);
-    const row = el('div', { class: `pr-row${selected ? ' selected' : ''}`, role: 'option', 'aria-selected': String(selected), tabindex: '0', dataset: { key: item.key } });
-    const pick = el('input', { type: 'checkbox', class: 'pr-pick', title: '여러 개 선택', 'aria-label': `${displayName(item)} 선택` });
-    pick.checked = selected;
-    pick.addEventListener('click', e => e.stopPropagation());
-    pick.addEventListener('change', () => toggleKey(item.key, pick.checked));
-    const meta = el('div', { class: 'pr-row-meta' });
+    const row = el('div', { class: `pr-row${selected ? ' selected' : ''}`, role: 'option', 'aria-selected': String(selected), tabindex: '0', title: displayName(item), dataset: { key: item.key } });
+    const [name, rest] = splitName(item);
+    const facts = [];
     if (item.scanned) {
-        meta.append(chip(`기록 ${item.count ?? 0}`));
-        if (state.source === 'ext' && item.stored) {
-            meta.append(chip(formatBytes(item.stored), { title: `원래 크기 ${formatBytes(item.bytes)} → 중복을 빼고 실제로 쓴 공간 ${formatBytes(item.stored)}` }));
-        } else if (item.bytes != null) {
-            meta.append(chip(formatBytes(item.bytes)));
-        }
+        const found = state.content?.map.get(item.key)?.length;
+        facts.push(found ? `기록 ${item.count ?? 0}개 중 ${found}개에 있음` : `기록 ${item.count ?? 0}`);
+        const size = state.source === 'ext' && item.stored ? item.stored : item.bytes;
+        if (size != null && !state.content) facts.push(formatBytes(size));
     }
-    if (item.lastTs) meta.append(chip(formatShortDate(item.lastTs), { title: `마지막 저장 ${formatDate(item.lastTs)}` }));
+    const meta = el('div', { class: 'pr-row-meta' }, facts.join(' · '));
     if (state.source === 'st' && item.bytes > CHROMIUM_IDB_VALUE_LIMIT * 0.8) {
-        meta.append(chip('100MB 넘음', { cls: 'pr-chip-warn', icon: 'fa-triangle-exclamation', title: '기록이 매우 큽니다. 일부 브라우저(시크릿 모드 등)는 한 항목이 약 127MB를 넘으면 저장을 거부하고, ST는 그 오류를 보여주지 않습니다. 설정의 "현재 채팅 점검"으로 확인할 수 있습니다.' }));
+        meta.append(el('span', { class: 'pr-warn', title: '일부 브라우저(시크릿 모드 등)는 한 항목이 약 127MB를 넘으면 저장을 거부하고, ST는 그 오류를 보여주지 않습니다. 설정의 "현재 채팅 점검"으로 확인할 수 있습니다.' }, ' · 기록이 매우 큼'));
     }
     const star = el('button', { class: `pr-star${item.metadata.isFavorite ? ' on' : ''}`, type: 'button', title: '즐겨찾기', 'aria-pressed': String(!!item.metadata.isFavorite) },
-        el('i', { class: `${item.metadata.isFavorite ? 'fa-solid' : 'fa-regular'} fa-star` }));
+        icon('fa-star'));
     star.addEventListener('click', (e) => {
         e.stopPropagation();
         const on = !item.metadata.isFavorite;
@@ -484,19 +597,29 @@ function renderRow(item) {
         item.metadata.isFavorite = on;
         star.classList.toggle('on', on);
         star.setAttribute('aria-pressed', String(on));
-        star.firstChild.className = `${on ? 'fa-solid' : 'fa-regular'} fa-star`;
     });
-    row.append(pick, avatarFor(item), el('div', { class: 'pr-row-main' }, el('div', { class: 'pr-row-name', title: displayName(item) }, displayName(item)), meta), star);
+    row.append(
+        el('span', { class: 'pr-pick', 'aria-hidden': 'true' }, icon('fa-check')),
+        avatarFor(item),
+        el('div', { class: 'pr-row-main' },
+            el('div', { class: 'pr-row-top' },
+                el('span', { class: 'pr-row-name' }, name),
+                // Copies from the ST storage have no real time (ts is only their order).
+                item.lastTs > 1e12 ? el('span', { class: 'pr-row-time', title: `마지막 저장 ${formatDate(item.lastTs)}` }, formatShortDate(item.lastTs)) : null),
+            rest ? el('div', { class: 'pr-row-file' }, rest) : null,
+            meta),
+        star);
     const activate = () => {
-        if (state.selectedKeys.length > 1) toggleKey(item.key, !selected);
-        else {
-            state.selectedKeys = selected ? [] : [item.key];
+        if (state.multi) { toggleKey(item.key, !selected); return; }
+        if (!selected) {
+            state.selectedKeys = [item.key];
             renderList();
             afterSelectionChange();
         }
+        showDetail(true);
     };
     row.addEventListener('click', activate);
-    row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } });
+    row.addEventListener('keydown', (e) => { if (e.target !== row) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } });
     return row;
 }
 
@@ -507,37 +630,64 @@ function toggleKey(key, on) {
 }
 
 function selectAllVisible() {
+    state.multi = true;
     const keys = filteredItems().map(i => i.key);
     state.selectedKeys = [...new Set([...state.selectedKeys, ...keys])];
     renderList();
     afterSelectionChange();
 }
 
-function afterSelectionChange({ keepMode = false } = {}) {
+/** @param {{auto?: boolean}} [opts] auto: selected by the window itself, not by the user */
+function afterSelectionChange({ auto = false } = {}) {
     const n = state.selectedKeys.length;
-    DOM.viewPanel.hidden = state.source === 'wi' || n === 0;
-    if (!keepMode || !n) {
-        state.mode = null;
-        state.field = null;
-        setSegmented(DOM.modeSeg, null);
-        DOM.viewOptions.replaceChildren();
-        DOM.fieldChips.replaceChildren();
-        DOM.previewText.replaceChildren(el('div', { class: 'pr-hint' }, n ? '위에서 볼 방식을 고르세요.' : ''));
-        DOM.preview.hidden = !n;
-        DOM.previewActions.replaceChildren();
-    } else if (state.mode) {
-        rerender();
-    }
+    state.viewToken++;
+    state.page = 0;
+    state.contentAll = false;
+    updateDetailVisibility();
+    updateListInfo(filteredItems().length);
+    updateMultiUi();
     renderSourceActions();
     renderDesc();
-    DOM.listInfo.textContent = `채팅 ${filteredItems().length}개${n ? ` 중 ${n}개 선택` : ''}`;
+    DOM.previewActions.replaceChildren();
+    DOM.fieldChips.replaceChildren();
+    if (!n) {
+        state.mode = null;
+        state.field = null;
+        DOM.previewText.replaceChildren();
+        return;
+    }
+    const first = findItem(state.selectedKeys[0]);
+    if (n > 1) DOM.detailName.textContent = `채팅 ${n}개`;
+    else {
+        const [name, rest] = splitName(first || { key: state.selectedKeys[0], metadata: {} });
+        DOM.detailName.replaceChildren(el('span', { class: 'pr-detail-char' }, name), rest ? el('span', { class: 'pr-detail-file' }, rest) : '');
+    }
+    const allBtn = DOM.modeSeg.querySelector('[data-id="all"]');
+    allBtn.disabled = n > 1;
+    allBtn.title = n > 1 ? '채팅을 하나만 골랐을 때 볼 수 있습니다' : '';
+
+    const wanted = MODES.some(m => m.id === getSettings().lastMode) ? getSettings().lastMode : 'all';
+    const mode = n > 1 && wanted === 'all' ? 'rawPrompt' : state.content ? 'all' : wanted;
+    const heavy = state.source === 'st' && state.selectedKeys.some(k => {
+        const it = findItem(k);
+        return it?.scanned ? it.bytes > ST_AUTOLOAD_LIMIT : auto;
+    });
+    if (heavy) {
+        state.mode = null;
+        setSegmented(DOM.modeSeg, null);
+        DOM.viewOptions.replaceChildren();
+        DOM.preview.classList.remove('pr-preview-timeline');
+        DOM.previewText.replaceChildren(el('div', { class: 'pr-hint' }, '기록이 클 수 있어 바로 읽지 않았습니다. 위에서 볼 내용을 고르면 읽어 옵니다.'));
+        return;
+    }
+    previewData(mode);
 }
 
 function renderSourceActions() {
     DOM.sourceActions.replaceChildren();
     if (!state.selectedKeys.length) return;
     if (state.source === 'ext') {
-        DOM.sourceActions.append(btn('선택한 채팅 기록 삭제', deleteSelectedChats, { iconName: 'fa-trash-can', cls: 'pr-btn-danger pr-btn-quiet', title: '확장 저장소에서 선택한 채팅의 기록을 모두 지웁니다' }));
+        DOM.sourceActions.append(btn('기록 삭제', deleteSelectedChats, { iconName: 'fa-trash-can', cls: 'pr-btn-danger pr-btn-quiet', title: '확장 저장소에서 선택한 채팅의 기록을 모두 지웁니다' }));
     } else if (state.source === 'st') {
         DOM.sourceActions.append(btn('확장 저장소로 복사', importSelectedFromSt, { iconName: 'fa-file-import', cls: 'pr-btn-quiet', title: 'ST 기본 저장소의 기록을 확장 저장소로 복사합니다. 이미 있는 기록은 건너뜁니다.' }));
     }
@@ -548,6 +698,7 @@ async function renderDesc() {
     const token = ++descToken;
     const keys = state.selectedKeys.slice(0, 5);
     DOM.desc.replaceChildren();
+    DOM.desc.open = false;
     DOM.desc.hidden = true;
     const descs = [];
     for (const key of keys) {
@@ -560,7 +711,7 @@ async function renderDesc() {
         if (isNotEmpty(d)) descs.push({ name: displayName(item), d });
     }
     if (token !== descToken || !descs.length) return;
-    DOM.desc.append(el('summary', {}, icon('fa-user'), el('span', {}, descs.length > 1 ? `캐릭터 설명 ${descs.length}개` : '캐릭터 설명')));
+    DOM.desc.append(el('summary', {}, icon('fa-chevron-right'), el('span', {}, descs.length > 1 ? `캐릭터 설명 ${descs.length}개` : '캐릭터 설명')));
     for (const x of descs) {
         DOM.desc.append(el('div', { class: 'pr-desc-item' }, el('div', { class: 'pr-desc-name' }, x.name), el('div', { class: 'pr-desc-text' }, processValue(x.d, {}))));
     }
@@ -577,7 +728,7 @@ function renderViewOptions() {
         DOM.viewOptions.append(toggle('읽기 모드', s.readingMode !== false, v => { saveSettings({ readingMode: v }); rerender(); }, '켜면 "역할: 내용" 형식, 끄면 원본 JSON'));
         if (s.readingMode !== false) DOM.viewOptions.append(toggle('메시지 사이 띄우기', s.spacingMode !== false, v => { saveSettings({ spacingMode: v }); rerender(); }));
     }
-    DOM.viewOptions.append(toggle('\\n 같은 이스케이프 그대로 두기', !!s.keepEscapes, v => { saveSettings({ keepEscapes: v }); rerender(); }));
+    DOM.viewOptions.append(toggle('이스케이프 그대로', !!s.keepEscapes, v => { saveSettings({ keepEscapes: v }); rerender(); }, '\\n 같은 문자를 줄바꿈으로 바꾸지 않습니다'));
     if (state.selectedKeys.length > 1 && state.mode !== 'all') {
         DOM.viewOptions.append(toggle('여러 채팅을 한 파일로 받기', !!s.combineDownloads, v => saveSettings({ combineDownloads: v })));
     }
@@ -591,20 +742,26 @@ function rerender() {
 
 async function previewData(mode) {
     if (!state.selectedKeys.length) return;
+    const token = ++state.viewToken;
     state.mode = mode;
     state.field = null;
     state.page = 0;
     setSegmented(DOM.modeSeg, mode);
     DOM.fieldChips.replaceChildren();
-    DOM.preview.hidden = false;
-    DOM.previewText.replaceChildren(el('div', { class: 'pr-hint' }, '불러오는 중…'));
+    // Keep the old content for a moment: quick loads then switch without a flash.
+    const slow = setTimeout(() => {
+        if (token === state.viewToken) DOM.previewText.replaceChildren(el('div', { class: 'pr-hint' }, '불러오는 중…'));
+    }, 150);
     try {
         await rerender();
-        setStatus('');
+        if (token === state.viewToken) DOM.preview.scrollTop = 0;
     } catch (e) {
         console.error(e);
+        if (token !== state.viewToken) return;
         DOM.previewText.replaceChildren(el('div', { class: 'pr-hint pr-error' }, `불러오지 못했습니다: ${e?.message ?? e}`));
         setStatus('불러오지 못했습니다.', 'error');
+    } finally {
+        clearTimeout(slow);
     }
 }
 
@@ -620,8 +777,10 @@ function setPreviewText(text) {
 }
 
 async function showRawPrompt() {
+    const token = state.viewToken;
     renderViewOptions();
     const data = await selectedLatest();
+    if (token !== state.viewToken) return;
     let text = '';
     for (const { item, entry } of data) {
         if (data.length > 1) text += formatSeparator(`채팅: ${displayName(item)}`);
@@ -632,8 +791,10 @@ async function showRawPrompt() {
 }
 
 async function showFields() {
+    const token = state.viewToken;
     renderViewOptions();
     const data = await selectedLatest();
+    if (token !== state.viewToken) return;
     const available = new Set();
     for (const { entry } of data) for (const f of DETAILED_FIELDS) if (isNotEmpty(entry?.fields?.[f])) available.add(f);
     DOM.fieldChips.replaceChildren();
@@ -650,11 +811,14 @@ async function showFields() {
 }
 
 async function showField(field) {
+    const token = state.viewToken;
     if (!DOM.fieldChips.childElementCount) await showFields();
+    if (token !== state.viewToken) return;
     state.field = field;
     DOM.fieldChips.querySelectorAll('.pr-field').forEach(c => c.classList.toggle('on', c.dataset.field === field));
     renderViewOptions();
     const data = await selectedLatest();
+    if (token !== state.viewToken) return;
     let text = '';
     for (const { item, entry } of data) {
         if (data.length > 1) text += formatSeparator(`채팅: ${displayName(item)}`);
@@ -677,6 +841,22 @@ function previewLines(messages) {
     return messages.map(m => `${roleLabel(m)}: ${processValue(contentToText(m?.content), { keepEscapes: keep })}`).join('\n');
 }
 
+/** While searching: the text around the first match instead of the end of the prompt. */
+function matchExcerpt(raw) {
+    const term = state.content && !state.contentAll ? state.content.term : '';
+    if (!term) return null;
+    for (const m of (Array.isArray(raw) ? raw : [{ content: raw }])) {
+        const text = contentToText(m?.content);
+        const at = text.toLowerCase().indexOf(term.toLowerCase());
+        if (at === -1) continue;
+        const from = Math.max(0, at - 70);
+        const end = at + term.length;
+        return el('div', { class: 'pr-take-match' }, m.role ? `${roleLabel(m)}: ` : '', from ? '…' : '', text.slice(from, at),
+            el('mark', {}, text.slice(at, end)), text.slice(end, end + 110), text.length > end + 110 ? '…' : '');
+    }
+    return null;
+}
+
 function takePreview(raw) {
     // Collapsed: the end of the prompt (what differs between takes). Open: beginning + end.
     let head = '';
@@ -692,6 +872,8 @@ function takePreview(raw) {
         head = t.length > 500 ? t.slice(0, Math.min(600, t.length - 500)) : '';
     }
     if (!tail) return el('div', { class: 'pr-take-preview pr-hint' }, '(프롬프트 없음)');
+    const around = matchExcerpt(raw);
+    if (around) return around;
     const box = el('div', { class: 'pr-take-preview', title: '눌러서 펼치기/접기' });
     if (head) box.append(el('div', { class: 'pr-take-head' }, head), el('div', { class: 'pr-take-gap' }, '⋯'));
     box.append(el('div', { class: 'pr-take-tail' }, tail));
@@ -700,6 +882,7 @@ function takePreview(raw) {
 }
 
 async function showHistory() {
+    const token = state.viewToken;
     renderViewOptions();
     DOM.previewActions.replaceChildren();
     if (state.selectedKeys.length !== 1) {
@@ -708,10 +891,16 @@ async function showHistory() {
     }
     const key = state.selectedKeys[0];
     const pageSize = Math.max(5, Number(getSettings().historyPageSize) || 20);
-    const total = await countEntries(state.source, key);
+    const ids = contentIds(key);
+    const total = ids ? ids.length : await countEntries(state.source, key);
+    if (token !== state.viewToken) return;
     const pages = Math.max(1, Math.ceil(total / pageSize));
     state.page = Math.min(Math.max(0, state.page), pages - 1);
-    const entries = await getEntriesPage(state.source, key, state.page * pageSize, pageSize, total);
+    const from = state.page * pageSize;
+    const entries = ids
+        ? await getEntriesByIds(key, ids.slice(from, from + pageSize))
+        : await getEntriesPage(state.source, key, from, pageSize, total);
+    if (token !== state.viewToken) return;
 
     DOM.preview.classList.add('pr-preview-timeline');
     const wrap = el('div', { class: 'pr-timeline' });
@@ -722,7 +911,10 @@ async function showHistory() {
     const newest = total - state.page * pageSize;
     const oldest = Math.max(1, newest - pageSize + 1);
     const top = el('div', { class: 'pr-tl-top' },
-        el('span', { class: 'pr-tl-range' }, `${total}개 중 #${newest}–#${oldest}`, el('span', { class: 'pr-muted' }, ' (최신순)')),
+        state.content
+            ? el('span', { class: 'pr-tl-range' }, ids ? `"${state.content.term}" 찾은 기록 ${total}개` : `모든 기록 ${total}개`,
+                el('button', { class: 'pr-link', type: 'button', onclick: () => { state.contentAll = !state.contentAll; previewData('all'); } }, ids ? '모든 기록 보기' : '찾은 것만 보기'))
+            : el('span', { class: 'pr-tl-range' }, `${total}개 중 #${newest}–#${oldest}`, el('span', { class: 'pr-muted' }, ' (최신순)')),
         pages > 1 ? pager(pages) : null);
     wrap.append(top);
 
@@ -744,27 +936,37 @@ async function showHistory() {
 function renderTake(entry, key) {
     const raw = entry.rawPrompt;
     const type = entry.type || (entry.source === 'st' ? 'st' : 'unknown');
-    const actions = el('div', { class: 'pr-take-actions' },
-        iconButton('fa-eye', '전체 보기 (다운로드 없이)', () => openEntryViewer(entry, 'prompt'), 'pr-ib-primary'),
-        iconButton('fa-copy', '프롬프트 복사', async () => {
-            const ok = await copyText(formatReadable(raw, { spacing: getSettings().spacingMode !== false }));
-            setStatus(ok ? `기록 #${entry.ordinal}을(를) 복사했습니다.` : '복사하지 못했습니다. "전체 보기"의 텍스트 선택 모드를 쓰세요.', ok ? '' : 'error');
-        }),
-        iconButton('fa-file-lines', '프롬프트를 .txt로 받기', () => downloadHistoryEntry(entry, 'raw')),
-        iconButton('fa-file-code', '기록 전체를 .json으로 받기', () => downloadHistoryEntry(entry, 'all')),
-        iconButton('fa-file-export', 'SillyTavern 가져오기용 .jsonl', () => openEntryViewer(entry, 'jsonl')));
+    const more = el('div', { class: 'pr-take-more', hidden: true },
+        btn('실리에 추가', () => openRestore(entry), { iconName: 'fa-arrow-right-to-bracket', title: '채팅, 봇, 페르소나, 로어북으로 다시 넣습니다' }),
+        btn('.txt로 받기', () => downloadHistoryEntry(entry, 'raw'), { iconName: 'fa-file-lines', title: '프롬프트만 받습니다' }),
+        btn('.json으로 받기', () => downloadHistoryEntry(entry, 'all'), { iconName: 'fa-file-code', title: '세부 정보까지 기록 전체를 받습니다' }),
+        btn('가져오기용 .jsonl', () => openEntryViewer(entry, 'jsonl'), { iconName: 'fa-file-export', title: 'SillyTavern 채팅 가져오기(Import) 형식' }));
     if (entry.source === 'ext') {
-        actions.append(iconButton('fa-trash-can', '이 기록 삭제', async () => {
+        more.append(btn('삭제', async () => {
             const ctx = SillyTavern.getContext();
             const ok = await ctx.callGenericPopup(`기록 #${entry.ordinal}을(를) 확장 저장소에서 삭제할까요?`, ctx.POPUP_TYPE.CONFIRM);
             if (!ok) return;
             await deleteRecord(entry.id);
             state.latestCache.delete(`ext:${key}`);
+            state.content?.map.set(key, (state.content.map.get(key) || []).filter(id => id !== entry.id));
             await refreshCounts();
-            await showHistory();
+            if (state.mode === 'all' && state.selectedKeys[0] === key) await showHistory();
             setStatus(`기록 #${entry.ordinal}을(를) 삭제했습니다.`);
-        }, 'pr-ib-danger'));
+        }, { iconName: 'fa-trash-can', cls: 'pr-btn-danger' }));
     }
+    const moreBtn = iconButton('fa-ellipsis', '실리에 추가, 받기, 삭제', () => {
+        more.hidden = !more.hidden;
+        moreBtn.classList.toggle('on', !more.hidden);
+        moreBtn.setAttribute('aria-expanded', String(!more.hidden));
+    });
+    moreBtn.setAttribute('aria-expanded', 'false');
+    const actions = el('div', { class: 'pr-take-actions' },
+        btn('전체 보기', () => openEntryViewer(entry, 'prompt'), { cls: 'pr-btn-small' }),
+        iconButton('fa-copy', '프롬프트 복사', async () => {
+            const ok = await copyText(formatReadable(raw, { spacing: getSettings().spacingMode !== false }));
+            setStatus(ok ? `기록 #${entry.ordinal}을(를) 복사했습니다.` : '복사하지 못했습니다. "전체 보기"의 텍스트 선택 모드를 쓰세요.', ok ? 'ok' : 'error');
+        }),
+        moreBtn);
     const facts = el('div', { class: 'pr-take-facts' },
         el('span', { class: `pr-type pr-type-${type}` }, TYPE_LABELS[type] || (type === 'st' ? 'ST 저장' : type)));
     if (entry.ts) facts.append(el('span', { class: 'pr-fact', title: formatDate(entry.ts) }, formatShortDate(entry.ts)));
@@ -774,11 +976,12 @@ function renderTake(entry, key) {
         el('span', { class: 'pr-take-node', 'aria-hidden': 'true' }),
         el('div', { class: 'pr-take-body' },
             el('div', { class: 'pr-take-row' }, el('span', { class: 'pr-take-no' }, `#${entry.ordinal}`), facts, actions),
+            more,
             takePreview(raw)));
 }
 
 function pager(pages) {
-    const go = (p) => { state.page = p; showHistory().then(() => { DOM.preview.scrollTop = 0; }); };
+    const go = (p) => { state.page = p; state.viewToken++; showHistory().then(() => { DOM.preview.scrollTop = 0; }); };
     const p = state.page;
     const input = el('input', { type: 'number', class: 'pr-input pr-page-input', min: '1', max: String(pages), 'aria-label': '페이지' });
     input.value = String(p + 1);
@@ -795,6 +998,24 @@ function pager(pages) {
         b('fa-angle-right', '다음 페이지 (더 오래된)', p + 1, p >= pages - 1),
         b('fa-angles-right', '10페이지 뒤 (더 오래된)', Math.min(pages - 1, p + 10), p >= pages - 1));
 }
+
+async function openRestore(entry) {
+    try {
+        const { openRestoreDialog } = await import('./restore.js');
+        await openRestoreDialog(entry, {
+            theme: getSettings().theme || 'st',
+            closeAll: async () => {
+                await viewerClose?.();
+                await mainPopup?.completeCancelled();
+            },
+        });
+    } catch (e) {
+        console.error(e);
+        setStatus(`열지 못했습니다: ${e?.message ?? e}`, 'error');
+    }
+}
+
+let viewerClose = null;
 
 async function openEntryViewer(entry, tab) {
     const item = findItem(entry.key);
@@ -813,8 +1034,12 @@ async function openEntryViewer(entry, tab) {
         nav, index, entry: nav ? null : entry, tab,
         title: item ? displayName(item) : entry.key,
         chatName: item ? displayName(item) : entry.key,
+        find: state.content && !state.contentAll ? state.content.term : '',
+        onRestore: openRestore,
+        onOpen: (popup) => { viewerClose = () => popup.completeCancelled(); },
         getSettings, saveSettings,
     });
+    viewerClose = null;
 }
 
 // ---------------------------------------------------------------- preview actions / downloads
@@ -830,7 +1055,7 @@ function renderPreviewActions() {
             const ok = await copyText(DOM.previewText.innerText);
             b.classList.add(ok ? 'pr-flash-ok' : 'pr-flash-err');
             setTimeout(() => b.classList.remove('pr-flash-ok', 'pr-flash-err'), 1200);
-            setStatus(ok ? '복사했습니다.' : '복사하지 못했습니다. "크게 보기"에서 텍스트 선택 모드를 쓰세요.', ok ? '' : 'error');
+            setStatus(ok ? '미리보기 내용을 복사했습니다.' : '복사하지 못했습니다. "크게 보기"에서 텍스트 선택 모드를 쓰세요.', ok ? '' : 'error');
         }, { iconName: 'fa-copy', cls: 'pr-btn-primary' }),
         btn('.txt로 받기', downloadCurrentPreview, { iconName: 'fa-download' }),
         btn('크게 보기', () => openViewer({ text: DOM.previewText.innerText, title: '미리보기', chatName: name, getSettings, saveSettings }), { iconName: 'fa-up-right-and-down-left-from-center', title: '큰 창에서 보고, 텍스트 선택 모드로 직접 복사할 수 있습니다' }));
@@ -838,6 +1063,10 @@ function renderPreviewActions() {
         const j = btn('가져오기용 .jsonl', showJsonlOptions, { iconName: 'fa-file-export', title: 'SillyTavern 채팅 가져오기(Import) 형식' });
         if (state.selectedKeys.length !== 1) { j.disabled = true; j.title = '채팅을 하나만 골라야 합니다'; }
         DOM.previewActions.append(j);
+        const add = btn('실리에 추가', async () => openRestore(await latestEntry(state.selectedKeys[0])), { iconName: 'fa-arrow-right-to-bracket', title: '채팅, 봇, 페르소나, 로어북으로 다시 넣습니다' });
+        add.disabled = j.disabled;
+        if (add.disabled) add.title = j.title;
+        DOM.previewActions.append(add);
     }
     if (mode === 'selected' && state.field === '__ALL__') {
         DOM.previewActions.append(btn('기록 전체 .json', () => performDownload('full_details', e => JSON.stringify(e?.full ?? {}, null, 2), '.json'), { iconName: 'fa-file-code' }));
@@ -1010,19 +1239,21 @@ export function handleWiChanged() {
 
 export async function openMainWindow() {
     if (popupOpen) return;
-    const ctx = SillyTavern.getContext();
     if (!root) buildRoot();
-    applyTheme();
     popupOpen = true;
-    const popup = new ctx.Popup(root, ctx.POPUP_TYPE.DISPLAY, '', {
-        wide: true, large: true, allowVerticalScrolling: true, leftAlign: true, animation: 'fast',
+    const popup = createPopup(root, getSettings().theme || 'st', {
         onClose: () => {
             popupOpen = false;
+            popupDialog = null;
+            mainPopup = null;
             clearStCache();
             clearChunkCache();
             for (const k of [...state.latestCache.keys()]) if (k.startsWith('st:')) state.latestCache.delete(k);
         },
     });
+    popupDialog = popup.dlg;
+    mainPopup = popup;
+    applyTheme();
     const shown = popup.show();
     try {
         if (state.source === 'wi') {

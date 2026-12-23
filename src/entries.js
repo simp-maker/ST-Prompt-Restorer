@@ -59,6 +59,7 @@ export function normalizeExt(rec, index) {
         full: rec,
         meta: {
             charName: rec.charName,
+            avatar: rec.avatar,
             userName: rec.userName,
             model: rec.model,
             source: rec.source,
@@ -108,6 +109,13 @@ export async function getLatestEntry(source, key) {
     const arr = await loadStArray(key);
     if (!arr.length) return null;
     return normalizeSt(arr[arr.length - 1], arr.length - 1, key);
+}
+
+/** Extension records by id, in the given order (used to list search results). */
+export async function getEntriesByIds(key, ids) {
+    const order = new Map((await getChatRecordKeys(key)).map((k, i) => [k.id, i]));
+    const recs = await Promise.all(ids.map(id => getRecord(id)));
+    return recs.filter(Boolean).map(r => normalizeExt(r, order.get(r.id) ?? 0));
 }
 
 /** Newest first. `offset` counts from the newest entry. */

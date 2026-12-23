@@ -13,13 +13,15 @@ import {
     toText,
     unescapeText,
 } from './format.js';
-import { contentToText, copyText, downloadText, el, formatBytes, formatDate, icon, iconButton, isNotEmpty, safeFileName } from './utils.js';
+import { measurePrompt } from './lengths.js';
+import { contentToText, copyText, createPopup, downloadText, el, formatBytes, formatDate, icon, iconButton, isNotEmpty, safeFileName } from './utils.js';
 
 const TABS = [
     { id: 'prompt', label: '프롬프트', icon: 'fa-message' },
+    { id: 'length', label: '길이' },
     { id: 'fields', label: '세부 필드', icon: 'fa-list-ul' },
-    { id: 'json', label: '원본 JSON', icon: 'fa-code' },
-    { id: 'jsonl', label: '가져오기용 JSONL', icon: 'fa-file-export' },
+    { id: 'json', label: 'JSON', icon: 'fa-code' },
+    { id: 'jsonl', label: 'JSONL', icon: 'fa-file-export' },
 ];
 
 /**
@@ -32,11 +34,13 @@ const TABS = [
  * @param {string} [opts.title]
  * @param {string} [opts.chatName]
  * @param {string} [opts.tab]
+ * @param {string} [opts.find] text to look for right away
+ * @param {(popup: object) => void} [opts.onOpen]
+ * @param {(entry: object) => void} [opts.onRestore] shows the "실리에 추가" button
  * @param {() => object} opts.getSettings
  * @param {(patch: object) => void} opts.saveSettings
  */
 export async function openViewer(opts) {
-    const ctx = SillyTavern.getContext();
     const settings = opts.getSettings() || {};
     const views = opts.views || (typeof opts.text === 'string' ? [{ id: 'text', label: '텍스트', text: opts.text, ext: '.txt', tag: 'text' }] : null);
     const plain = !!views;
@@ -70,7 +74,67 @@ export async function openViewer(opts) {
     const statusEl = el('div', { class: 'pr-v-status', role: 'status', 'aria-live': 'polite' });
     const body = el('div', { class: 'pr-v-body', tabindex: '0' });
 
-    root.append(el('div', { class: 'pr-v-head' }, titleEl, navEl), metaEl, tabsEl, optionsEl, actions, statusEl, body);
+    // ---------- find
+    const findInput = el('input', { type: 'search', class: 'pr-input', placeholder: '찾을 말', 'aria-label': '찾을 말' });
+    const findCount = el('span', { class: 'pr-muted pr-find-count', role: 'status' });
+    const findRow = el('div', { class: 'pr-find', hidden: true }, findInput, findCount,
+        iconButton('fa-chevron-up', '이전 결과', () => stepFind(-1)), iconButton('fa-chevron-down', '다음 결과', () => stepFind(1)),
+        iconButton('fa-xmark', '찾기 닫기', () => toggleFind(false)));
+    let hits = [];
+    let hit = -1;
+    const paint = (name, ranges) => {
+        if (!globalThis.CSS?.highlights || typeof Highlight !== 'function') return;
+        if (ranges.length) CSS.highlights.set(name, new Highlight(...ranges)); else CSS.highlights.delete(name);
+    };
+    // Ranges only: the text itself is never rewritten, so long prompts stay quick.
+    function runFind() {
+        const term = findInput.value.toLowerCase();
+        hits = [];
+        hit = -1;
+        if (term && state.selectMode) { state.selectMode = false; render(); }
+        if (term) {
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            for (let n = walker.nextNode(); n && hits.length < 2000; n = walker.nextNode()) {
+                const t = n.data.toLowerCase();
+                if (t.length !== n.data.length) continue;
+                for (let i = t.indexOf(term); i !== -1 && hits.length < 2000; i = t.indexOf(term, i + term.length)) {
+                    const r = document.createRange();
+                    r.setStart(n, i);
+                    r.setEnd(n, i + term.length);
+                    hits.push(r);
+                }
+            }
+        }
+        paint('pr-find', hits);
+        paint('pr-find-now', []);
+        findCount.textContent = term ? '0개' : '';
+        if (hits.length) stepFind(1);
+    }
+    function stepFind(d) {
+        if (!hits.length) return;
+        hit = (hit + d + hits.length) % hits.length;
+        const r = hits[hit];
+        paint('pr-find-now', [r]);
+        body.scrollTop += r.getBoundingClientRect().top - body.getBoundingClientRect().top - body.clientHeight / 3;
+        findCount.textContent = `${hit + 1}/${hits.length}${hits.length >= 2000 ? '+' : ''}`;
+        if (!globalThis.CSS?.highlights) { const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+    }
+    function toggleFind(on) {
+        findRow.hidden = !on;
+        findBtn.classList.toggle('on', on);
+        if (on) { findInput.focus(); findInput.select(); runFind(); } else { hits = []; paint('pr-find', []); paint('pr-find-now', []); }
+    }
+    findInput.addEventListener('input', () => { clearTimeout(findInput._t); findInput._t = setTimeout(runFind, 150); });
+    findInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); toggleFind(false); body.focus(); }
+    });
+
+    root.append(
+        el('div', { class: 'pr-v-head' }, titleEl, navEl),
+        metaEl,
+        el('div', { class: 'pr-v-bar' }, tabsEl, actions),
+        optionsEl, findRow, body, statusEl);
     const setStatus = (msg) => { statusEl.textContent = msg || ''; };
 
     // ---------- navigation
@@ -90,6 +154,7 @@ export async function openViewer(opts) {
         render();
         body.scrollTop = 0;
         setStatus('');
+        if (!findRow.hidden) runFind();
     }
     posInput.addEventListener('change', () => go(Number(posInput.value) - 1));
     if (opts.nav && !plain) navEl.append(prevBtn, el('span', { class: 'pr-page-pos' }, el('span', { class: 'pr-muted' }, '#'), posInput, posTotal), nextBtn);
@@ -105,7 +170,7 @@ export async function openViewer(opts) {
     if (tabDefs.length > 1) {
         for (const t of tabDefs) {
             const b = el('button', { class: 'pr-seg-btn', type: 'button', role: 'tab', dataset: { id: t.id } }, t.icon ? icon(t.icon) : null, el('span', {}, t.label));
-            b.addEventListener('click', () => { state.tab = t.id; render(); body.scrollTop = 0; });
+            b.addEventListener('click', () => { state.tab = t.id; render(); body.scrollTop = 0; if (!findRow.hidden) runFind(); });
             tabsEl.append(b);
         }
     } else {
@@ -114,7 +179,7 @@ export async function openViewer(opts) {
 
     // ---------- actions
     const mkBtn = (iconName, label, onClick, cls = '') => {
-        const b = el('button', { class: `pr-btn ${cls}`.trim(), type: 'button' }, icon(iconName), el('span', {}, label));
+        const b = el('button', { class: `pr-btn ${cls}`.trim(), type: 'button', title: label, 'aria-label': label }, icon(iconName), el('span', {}, label));
         b.addEventListener('click', onClick);
         return b;
     };
@@ -134,7 +199,10 @@ export async function openViewer(opts) {
     const selectBtn = mkBtn('fa-i-cursor', '텍스트 선택 모드', () => { state.selectMode = !state.selectMode; render(); });
     selectBtn.title = '텍스트 상자로 바꿔서, 길게 누르거나 Ctrl+A로 전체 선택할 수 있습니다';
     const scrollEnd = (top) => { const t = body.querySelector('textarea') || body; t.scrollTop = top ? 0 : t.scrollHeight; };
-    actions.append(copyBtn, dlBtn, selectBtn, el('span', { class: 'pr-spacer' }),
+    const findBtn = iconButton('fa-magnifying-glass', '이 안에서 찾기', () => toggleFind(findRow.hidden));
+    const optBtn = iconButton('fa-sliders', '보기 옵션', () => optBtn.classList.toggle('on', root.classList.toggle('pr-show-options')), 'pr-v-optbtn');
+    if (opts.onRestore && !plain) actions.append(mkBtn('fa-arrow-right-to-bracket', '실리에 추가', () => state.entry && opts.onRestore(state.entry)));
+    actions.append(copyBtn, dlBtn, selectBtn, findBtn, optBtn,
         iconButton('fa-arrow-up', '맨 위로', () => scrollEnd(true)), iconButton('fa-arrow-down', '맨 아래로', () => scrollEnd(false)));
 
     function toggle(label, checked, onChange, title) {
@@ -149,26 +217,26 @@ export async function openViewer(opts) {
         if (plain || !state.entry) { metaEl.hidden = true; return; }
         metaEl.hidden = false;
         const e = state.entry;
-        const add = (text, cls = '', title) => metaEl.append(el('span', { class: `pr-chip ${cls}`.trim(), title: title || null }, text));
+        const add = (text, cls = '', title) => metaEl.append(el('span', { class: cls || null, title: title || null }, text));
         const type = e.type || (e.source === 'st' ? 'st' : null);
         if (type) add(TYPE_LABELS[type] || type, `pr-type pr-type-${type}`);
         if (e.mesId != null) add(`메시지 #${e.mesId}`);
         if (e.ts) add(formatDate(e.ts));
-        else add('시간 정보 없음', 'pr-chip-dim');
+        else add('시간 정보 없음');
         if (e.meta?.model) add(e.meta.model, '', [e.meta.mainApi, e.meta.source].filter(Boolean).join(' / '));
         else if (e.meta?.mainApi) add(e.meta.mainApi);
         if (e.meta?.presetName) add(`프리셋 ${e.meta.presetName}`);
         if (Array.isArray(e.rawPrompt)) add(`메시지 ${e.rawPrompt.length}개`);
         else if (typeof e.rawPrompt === 'string') add(`${e.rawPrompt.length.toLocaleString()}자`);
         if (e.meta?.size) add(formatBytes(e.meta.size), '', '원래 크기');
-        add(e.source === 'ext' ? '확장 저장소' : 'ST 기본 저장소', 'pr-chip-dim');
+        add(e.source === 'ext' ? '확장 저장소' : 'ST 기본 저장소');
     }
 
     function availableFields(entry) {
         const f = entry?.fields || {};
         const list = DETAILED_FIELDS.filter(k => isNotEmpty(f[k]));
         for (const k of Object.keys(f)) {
-            if (!list.includes(k) && isNotEmpty(f[k]) && typeof f[k] !== 'number' && typeof f[k] !== 'boolean') list.push(k);
+            if (k !== 'stSource' && !list.includes(k) && isNotEmpty(f[k]) && typeof f[k] !== 'number' && typeof f[k] !== 'boolean') list.push(k);
         }
         return list;
     }
@@ -241,6 +309,25 @@ export async function openViewer(opts) {
         setBodyText(text || '(이 기록에는 세부 필드가 저장되지 않았습니다)');
     }
 
+    function renderLengthTab() {
+        const { total, rows } = measurePrompt(state.entry);
+        state.fileExt = '.txt';
+        state.fileTag = 'length';
+        const pct = (n) => (total ? n / total * 100 : 0);
+        const label = (n) => (n > 0 && pct(n) < 1 ? '1% 미만' : `${Math.round(pct(n))}%`);
+        state.currentText = [`전체\t${total}자`, ...rows.map(r => `${r.label}\t${r.chars}자\t${label(r.chars)}`)].join('\n');
+        const max = Math.max(1, ...rows.map(r => r.chars));
+        body.classList.remove('pr-mono');
+        body.replaceChildren(el('div', { class: 'pr-len' },
+            el('div', { class: 'pr-len-total' }, `전체 ${total.toLocaleString()}자`),
+            rows.map(r => el('div', { class: 'pr-len-row' },
+                el('span', {}, r.label),
+                el('span', { class: 'pr-len-bar', 'aria-hidden': 'true' }, el('span', { style: { width: `${r.chars / max * 100}%` } })),
+                el('span', { class: 'pr-len-num' }, `${r.chars.toLocaleString()}자`),
+                el('span', { class: 'pr-len-num pr-muted' }, label(r.chars)))),
+            el('div', { class: 'pr-hint' }, '글자 수 기준이라 토큰 비율과는 조금 다를 수 있습니다.')));
+    }
+
     function renderJsonTab() {
         optionsEl.append(el('span', { class: 'pr-muted' }, '저장된 기록을 손대지 않고 그대로 보여 줍니다.'));
         state.fileExt = '.json';
@@ -281,6 +368,7 @@ export async function openViewer(opts) {
         selectBtn.querySelector('span').textContent = state.selectMode ? '읽기 화면으로' : '텍스트 선택 모드';
         tabsEl.querySelectorAll('.pr-seg-btn').forEach(b => b.setAttribute('aria-selected', String(b.dataset.id === state.tab)));
         if (plain) {
+            optBtn.hidden = true;
             titleEl.textContent = opts.title || '보기';
             const v = views.find(x => x.id === state.tab) || views[0];
             state.fileExt = v.ext || '.txt';
@@ -302,17 +390,30 @@ export async function openViewer(opts) {
         renderMeta();
         if (!e) { setBodyText('(기록 없음)'); return; }
         switch (state.tab) {
+            case 'length': renderLengthTab(); break;
             case 'fields': renderFieldsTab(); break;
             case 'json': renderJsonTab(); break;
             case 'jsonl': renderJsonlTab(); break;
             default: renderPromptTab(); break;
         }
         optionsEl.hidden = !optionsEl.childElementCount;
+        optBtn.disabled = optionsEl.hidden;
+        if (hits.length) { hits = []; paint('pr-find', []); paint('pr-find-now', []); }
     }
 
     if (!state.entry && opts.nav && !plain) state.entry = await opts.nav.load(state.index);
     render();
 
-    const popup = new ctx.Popup(root, ctx.POPUP_TYPE.DISPLAY, '', { wide: true, large: true, allowVerticalScrolling: true, leftAlign: true, animation: 'fast' });
-    await popup.show();
+    const popup = createPopup(root, themeName);
+    const shown = popup.show();
+    opts.onOpen?.(popup);
+    if (opts.find) {
+        findInput.value = opts.find;
+        // Positions are only right once the opening animation is over.
+        await Promise.allSettled((popup.dlg.getAnimations?.() ?? []).map(a => a.finished));
+        toggleFind(true);
+    }
+    await shown;
+    paint('pr-find', []);
+    paint('pr-find-now', []);
 }

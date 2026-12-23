@@ -527,6 +527,120 @@ export async function countAllRecords() {
     return reqP(db.transaction(STORE_RECORDS).objectStore(STORE_RECORDS).count());
 }
 
+/** Hands a whole store to `onRows` in batches (keeps memory flat). */
+export async function readStore(name, onRows, size = 200) {
+    const db = await openDb();
+    let from = null;
+    for (;;) {
+        const store = db.transaction(name).objectStore(name);
+        const range = from === null ? null : IDBKeyRange.lowerBound(from, true);
+        const [rows, keys] = await Promise.all([reqP(store.getAll(range, size)), reqP(store.getAllKeys(range, size))]);
+        if (!rows.length) return;
+        if (await onRows(rows) === false) return;
+        if (rows.length < size) return;
+        from = keys[keys.length - 1];
+    }
+}
+
+function encHas(enc, term, keys) {
+    if (!enc || typeof enc !== 'object') return false;
+    if (enc.s) return enc.s.some(k => keys.has(k));
+    if (typeof enc.v === 'string') return enc.v.toLowerCase().includes(term);
+    const parts = enc.a || (enc.o && Object.values(enc.o));
+    return !!parts && parts.some(e => encHas(e, term, keys));
+}
+
+/**
+ * Finds the records whose prompt contains `text`. Every distinct piece of text is
+ * stored once, so only those pieces are searched, not every prompt.
+ * @returns {Promise<Map<string, number[]>|null>} chatId -> record ids, oldest first (null when stopped)
+ */
+export async function searchRecords(text, shouldStop = () => false) {
+    const term = text.toLowerCase();
+    const keys = new Set();
+    await readStore(STORE_CHUNKS, rows => {
+        for (const c of rows) if (c.t.toLowerCase().includes(term)) keys.add(c.h);
+        return !shouldStop();
+    });
+    const found = [];
+    await readStore(STORE_RECORDS, rows => {
+        for (const r of rows) {
+            const hit = r.v === 2 ? encHas(r.enc?.p, term, keys) : JSON.stringify(r.rawPrompt ?? '').toLowerCase().includes(term);
+            if (hit) found.push([r.chatId, r.ts, r.id]);
+        }
+        return !shouldStop();
+    });
+    if (shouldStop()) return null;
+    found.sort((a, b) => a[1] - b[1]);
+    const out = new Map();
+    for (const [chatId, , id] of found) out.set(chatId, [...(out.get(chatId) || []), id]);
+    return out;
+}
+
+/**
+ * Adds encoded records from a backup in one transaction, creating missing chunks.
+ * Records already present (same chat, time and prompt) are skipped.
+ */
+export async function importRecords(recs, textOf) {
+    const db = await openDb();
+    const tx = db.transaction(PROMPT_STORES, 'readwrite');
+    const done = txDone(tx);
+    const records = tx.objectStore(STORE_RECORDS);
+    const chunks = tx.objectStore(STORE_CHUNKS);
+    const slow = []; // legacy records and hash collisions: re-encoded one by one
+    let added = 0;
+    const present = await Promise.all(recs.map(r => reqP(records.index('chatId_ts').getAll(IDBKeyRange.only([r.chatId, r.ts])))));
+    const fresh = recs.filter((r, i) => !present[i].some(x => x.hash === r.hash));
+    const refs = fresh.map(r => (r.v === 2 ? refsOfEnc(r.enc) : null));
+    const all = [...new Set(refs.flatMap(s => (s ? [...s] : [])))];
+    const have = new Map();
+    await Promise.all(all.map(k => reqP(chunks.get(k)).then(ex => have.set(k, ex))));
+    const stats = { createdBytes: 0, createdCount: 0, freedBytes: 0, freedCount: 0 };
+    const perChat = new Map();
+    const touched = new Set();
+    fresh.forEach((r, i) => {
+        const bad = !refs[i] || [...refs[i]].some(k => {
+            const t = textOf(k);
+            return t === undefined || (have.get(k) && have.get(k).t !== t);
+        });
+        if (bad) { slow.push(r); return; }
+        const c = perChat.get(r.chatId) || { rec: r, count: 0, bytes: 0, stored: 0 };
+        for (const k of refs[i]) {
+            let ex = have.get(k);
+            if (!ex) {
+                const t = textOf(k);
+                ex = { h: k, t, r: 0, b: estimateBytes(t) };
+                have.set(k, ex);
+                stats.createdBytes += ex.b;
+                stats.createdCount++;
+                c.stored += ex.b;
+            }
+            ex.r = (ex.r || 0) + 1;
+            touched.add(k);
+        }
+        const { id: _id, ...rec } = r;
+        records.add(rec);
+        added++;
+        c.count++;
+        c.bytes += r.size || 0;
+        if (r.ts >= c.rec.ts) c.rec = r;
+        perChat.set(r.chatId, c);
+    });
+    for (const k of touched) chunks.put(have.get(k));
+    for (const [chatId, c] of perChat) updateSummary(tx.objectStore(STORE_CHATS), chatId, c.rec, { countDelta: c.count, bytesDelta: c.bytes, storedDelta: c.stored });
+    bumpStats(tx.objectStore(STORE_META), 'stats', stats);
+    await done;
+    for (const r of slow) {
+        const { id: _id, v, enc, ...meta } = r;
+        if (v !== 2) { await addRecord(meta); added++; continue; }
+        try {
+            await addRecord({ ...meta, rawPrompt: decodeValue(enc.p, textOf), details: enc.d ? decodeValue(enc.d, textOf) : null });
+            added++;
+        } catch (e) { console.error('[PromptRestorer] damaged record in backup', e); }
+    }
+    return { added };
+}
+
 /** Clears prompt records only (world-info backups are kept). */
 export async function clearAll() {
     const db = await openDb();

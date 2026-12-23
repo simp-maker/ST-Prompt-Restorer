@@ -221,3 +221,24 @@ export function iconButton(iconName, title, onClick, cls = '') {
     if (onClick) b.addEventListener('click', (e) => { e.stopPropagation(); onClick(e); });
     return b;
 }
+
+const THEMES = ['st', 'dark', 'light'];
+
+/** Puts the theme class on an element (window root or the SillyTavern popup around it). */
+export function setThemeClass(node, theme) {
+    if (!node) return;
+    node.classList.remove(...THEMES.map(t => `pr-theme-${t}`));
+    node.classList.add(`pr-theme-${THEMES.includes(theme) ? theme : 'st'}`);
+}
+
+/**
+ * Opens a node as a SillyTavern popup that is painted by this extension as a whole,
+ * so the dark/light themes do not look like a window inside another window.
+ */
+export function createPopup(node, theme, options = {}) {
+    const ctx = SillyTavern.getContext();
+    const popup = new ctx.Popup(node, ctx.POPUP_TYPE.DISPLAY, '', { large: true, leftAlign: true, animation: 'fast', ...options });
+    popup.dlg?.classList.add('pr-popup');
+    setThemeClass(popup.dlg, theme);
+    return popup;
+}

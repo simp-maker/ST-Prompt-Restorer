@@ -8,6 +8,12 @@ import { deepClone, estimateBytes, hashPrompt, stripDataUris } from './utils.js'
 // chat history; skipped to keep records small.
 const DETAIL_EXCLUDE = new Set(['rawPrompt', 'finalPrompt', 'mesSendString', 'generatedPromptCache', 'mesId']);
 
+// Card fields kept for "실리에 추가". They are stored as one JSON text, so an unchanged
+// card costs a single reference per record.
+const CARD_FIELDS = ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'alternate_greetings',
+    'system_prompt', 'post_history_instructions', 'creator_notes', 'creator', 'character_version', 'tags'];
+
+let pendingWorldInfo = [];
 let pendingGeneration = null;
 let itemizedSource = null;
 let getModel = null;
@@ -61,6 +67,39 @@ function describeChat(ctx) {
     return { isGroup, groupId: ctx.groupId ?? null, charName, groupName, avatar };
 }
 
+/** The originals behind the prompt: card, persona and activated lorebook entries. */
+function pickSource(ctx, activated) {
+    const out = {};
+    try {
+        const ch = ctx.characters?.[ctx.characterId];
+        if (ch) {
+            const d = ch.data || ch;
+            const card = {};
+            for (const k of CARD_FIELDS) if (d[k]?.length) card[k] = d[k];
+            if (d.extensions?.depth_prompt?.prompt) card.depth_prompt = d.extensions.depth_prompt;
+            card.name = ch.name;
+            out.card = JSON.stringify(card);
+        }
+        const pu = ctx.powerUserSettings;
+        if (pu?.persona_description) {
+            out.persona = JSON.stringify({
+                name: ctx.name1, description: pu.persona_description, position: pu.persona_description_position,
+                depth: pu.persona_description_depth, role: pu.persona_description_role,
+            });
+        }
+        if (activated.length) {
+            out.wi = activated.map(({ hash: _h, decorators, uid: _u, ...e }) => {
+                // ST splits "@@..." lines off the text while scanning: put them back.
+                if (decorators?.length) e.content = `${decorators.join('\n')}\n${e.content}`;
+                return JSON.stringify(e);
+            });
+        }
+    } catch (e) {
+        console.warn('[PromptRestorer] could not keep the originals', e);
+    }
+    return out;
+}
+
 function currentModel(ctx) {
     try {
         if (ctx.mainApi === 'openai' && typeof getModel === 'function') {
@@ -86,7 +125,7 @@ async function waitForItemized(rawRef, mesId, previous) {
     return null;
 }
 
-async function persist(record, rawRef, previous, settings) {
+async function persist(record, rawRef, previous, settings, stSource) {
     let id;
     try {
         id = await addRecord(record);
@@ -105,7 +144,7 @@ async function persist(record, rawRef, previous, settings) {
                 tokenizer: entry.tokenizer || null,
             };
             if (settings.saveDetails) {
-                const details = pickDetails(entry);
+                const details = { ...pickDetails(entry), stSource };
                 if (settings.stripMedia) Object.assign(details, stripDataUris(details));
                 patch.details = details;
                 patch.size = record.size + estimateBytes(details);
@@ -142,8 +181,13 @@ export function initCapture({ getSettings, itemizedModule, getChatCompletionMode
 
     eventSource.on(eventTypes.GENERATION_STARTED, (type, _params, dryRun) => {
         if (dryRun) return;
+        pendingWorldInfo = [];
         pendingGeneration = { type: type || 'normal', at: Date.now() };
     });
+
+    if (eventTypes.WORLD_INFO_ACTIVATED) {
+        eventSource.on(eventTypes.WORLD_INFO_ACTIVATED, (list) => { pendingWorldInfo = Array.isArray(list) ? list : []; });
+    }
 
     const onAfterData = (generateData, dryRun) => {
         if (dryRun) return;
@@ -192,7 +236,9 @@ export function initCapture({ getSettings, itemizedModule, getChatCompletionMode
         record.size = estimateBytes(rawPrompt);
 
         // Don't hold up the generation request: write in the background.
-        setTimeout(() => persist(record, rawRef, previous, settings), 0);
+        const stSource = settings.saveDetails ? pickSource(c, pendingWorldInfo) : null;
+        pendingWorldInfo = [];
+        setTimeout(() => persist(record, rawRef, previous, settings, stSource), 0);
     };
 
     // Run after other extensions had their chance to modify the prompt.
